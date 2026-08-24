@@ -141,6 +141,80 @@ describe('OpsCenter Creator — Severity Mapping', () => {
   });
 });
 
+describe('Investigation Callback — Severity From Findings', () => {
+  const SEVERITY_RANK: Record<string, number> = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1, MINIMAL: 0 };
+
+  function parseSeverity(text: string): string | null {
+    const m = text.trim().toUpperCase().match(/^[*_\s]*(CRITICAL|HIGH|MEDIUM|LOW|MINIMAL)\b/);
+    return m ? m[1] : null;
+  }
+
+  function highestSeverity(severities: string[]): string | null {
+    let best: string | null = null;
+    for (const s of severities) {
+      if (best === null || (SEVERITY_RANK[s] ?? -1) > (SEVERITY_RANK[best] ?? -1)) best = s;
+    }
+    return best;
+  }
+
+  // Mirrors buildOutput's priority derivation.
+  function derivePriority(hasImpact: boolean, overallSeverity: string | null, taskPriority: string): string {
+    return hasImpact ? (overallSeverity || taskPriority) : 'LOW';
+  }
+
+  // Mirrors parseAgentAnalysis: findings are capped at 5 for display, but the
+  // overall severity is computed across ALL findings.
+  function overallFromBullets(severities: string[]): { displayed: number; overall: string | null } {
+    return { displayed: Math.min(severities.length, 5), overall: highestSeverity(severities) };
+  }
+
+  test('parses the severity word from a Key Findings bullet', () => {
+    expect(parseSeverity('HIGH — service will be unavailable, no redundancy')).toBe('HIGH');
+    expect(parseSeverity('low impact, full redundancy in place')).toBe('LOW');
+  });
+
+  test('returns null when no severity word is present', () => {
+    expect(parseSeverity('the web tier reads from the affected database')).toBeNull();
+  });
+
+  test('only accepts a severity word that leads the bullet detail', () => {
+    // Leading severity (skill format) → parsed.
+    expect(parseSeverity('CRITICAL — will be unavailable, no redundancy')).toBe('CRITICAL');
+    expect(parseSeverity('**HIGH** — significant degradation')).toBe('HIGH');
+    // Severity word only later in the sentence → not misread.
+    expect(parseSeverity('baseline is fine, escalates to CRITICAL under load')).toBeNull();
+  });
+
+  test('overall severity considers findings beyond the 5-finding display cap', () => {
+    // 6 workloads; the CRITICAL one is 6th and dropped from the displayed findings,
+    // but must still drive the overall severity (else the OpsItem is under-reported).
+    const severities = ['LOW', 'LOW', 'MEDIUM', 'LOW', 'MEDIUM', 'CRITICAL'];
+    const { displayed, overall } = overallFromBullets(severities);
+    expect(displayed).toBe(5);
+    expect(overall).toBe('CRITICAL');
+  });
+
+  test('overall severity is the highest across findings', () => {
+    expect(highestSeverity(['LOW', 'HIGH', 'MEDIUM'])).toBe('HIGH');
+    expect(highestSeverity(['CRITICAL', 'HIGH'])).toBe('CRITICAL');
+    expect(highestSeverity([])).toBeNull();
+  });
+
+  test('no-impact result is LOW despite a HIGH intake priority', () => {
+    // scheduledChange maps to HIGH at intake, but the agent found no impact.
+    expect(derivePriority(false, null, 'HIGH')).toBe('LOW');
+  });
+
+  test('impact severity comes from findings, not the intake priority', () => {
+    // Agent concluded LOW even though the event category mapped to HIGH at intake.
+    expect(derivePriority(true, 'LOW', 'HIGH')).toBe('LOW');
+  });
+
+  test('falls back to task priority when impact exists but no severity was parsed', () => {
+    expect(derivePriority(true, null, 'HIGH')).toBe('HIGH');
+  });
+});
+
 describe('Investigation Trigger — Webhook Title', () => {
   function buildTitle(incidentId: string, service: string, eventType: string, region: string): string {
     return `[${incidentId}] AWS Health: ${service} ${eventType} in ${region}`;
