@@ -1,5 +1,5 @@
 import { EventBridgeEvent } from 'aws-lambda';
-import { DynamoDBClient, ScanCommand, DeleteItemCommand } from '@aws-sdk/client-dynamodb';
+import { DynamoDBClient, GetItemCommand, ScanCommand, DeleteItemCommand } from '@aws-sdk/client-dynamodb';
 import { SFNClient, SendTaskSuccessCommand, SendTaskFailureCommand } from '@aws-sdk/client-sfn';
 import {
   DevOpsAgentClient,
@@ -118,8 +118,8 @@ export const handler = async (
       console.log(`Task failure sent for investigation ${correlationKey}: ${errorMessage}`);
     }
 
-    // Clean up the token record
-    await deleteTaskToken(correlationKey);
+    // Clean up the exact token record we resolved
+    await deleteTaskToken(taskTokenRecord.investigationId);
   } catch (error) {
     console.error(`Failed to send task response for ${correlationKey}:`, error);
     throw error;
@@ -191,16 +191,32 @@ async function getAgentAnalysis(agentSpaceId: string, executionId: string): Prom
 
 // ─── Correlation ────────────────────────────────────────────────────────────
 
+/** Extracts the value of a `[PREFIX:value]` tag from text, or null if absent/empty. */
+function extractTag(text: string, prefix: string): string | null {
+  const start = text.indexOf(prefix);
+  if (start === -1) return null;
+  const valueStart = start + prefix.length;
+  const end = text.indexOf(']', valueStart);
+  if (end === -1) return null;
+  return text.substring(valueStart, end).trim() || null;
+}
+
 /**
  * Extracts the correlation key from the first journal message.
  *
- * The Investigation Trigger embeds correlation data in two places:
- * 1. Description starts with: [CORRELATION_ID:{healthEventArn}]
- * 2. Title starts with: [{incidentId}] AWS Health: ...
+ * The Investigation Trigger embeds correlation data in three places:
+ * 1. Description: [INVESTIGATION_ID:{incidentId}]  — unique per investigation
+ * 2. Description: [CORRELATION_ID:{healthEventArn}] — shared across investigations for one event
+ * 3. Title: [{incidentId}] AWS Health: ...
  *
- * Strategy:
- * - Primary: extract healthEventArn from [CORRELATION_ID:...] → search DynamoDB by healthEventId
- * - Fallback: extract incidentId from title [{incidentId}] → search DynamoDB by investigationId
+ * Strategy (most-specific first):
+ * - Primary: incidentId from [INVESTIGATION_ID:...] → keyed lookup by investigationId (unique).
+ * - Legacy: healthEventArn from [CORRELATION_ID:...] → scan by healthEventId (NOT unique; first match).
+ * - Fallback: incidentId from title [{incidentId}] → lookup by investigationId.
+ *
+ * The healthEventArn is shared by every investigation spawned for the same Health event,
+ * so it cannot disambiguate concurrent investigations. INVESTIGATION_ID is preferred
+ * because it maps 1:1 to a token-table row.
  */
 function extractCorrelationKey(message: MessageContent): string | null {
   if (message.role !== 'user') {
@@ -212,34 +228,26 @@ function extractCorrelationKey(message: MessageContent): string | null {
     .map(c => c.text!)
     .join(' ');
 
-  // Primary: [CORRELATION_ID:{healthEventArn}] in description
-  const prefix = '[CORRELATION_ID:';
-  const startIdx = textContent.indexOf(prefix);
-  if (startIdx !== -1) {
-    const valueStart = startIdx + prefix.length;
-    const endIdx = textContent.indexOf(']', valueStart);
-    if (endIdx !== -1) {
-      const correlationId = textContent.substring(valueStart, endIdx).trim();
-      if (correlationId) {
-        console.log(`Correlation via CORRELATION_ID tag: ${correlationId}`);
-        return `arn:${correlationId}`;
-      }
-    }
+  // Primary: [INVESTIGATION_ID:{incidentId}] — unique per investigation.
+  const investigationId = extractTag(textContent, '[INVESTIGATION_ID:');
+  if (investigationId) {
+    console.log(`Correlation via INVESTIGATION_ID tag: ${investigationId}`);
+    return investigationId;
+  }
+
+  // Legacy: [CORRELATION_ID:{healthEventArn}] — kept for rows created before
+  // INVESTIGATION_ID tagging. Returns an `arn:`-prefixed key handled by the scan path.
+  const correlationId = extractTag(textContent, '[CORRELATION_ID:');
+  if (correlationId) {
+    console.log(`Correlation via CORRELATION_ID tag: ${correlationId}`);
+    return `arn:${correlationId}`;
   }
 
   // Fallback: [{incidentId}] in title (format: TITLE: [{incidentId}] AWS Health: ...)
-  const titlePrefix = 'TITLE: [';
-  const titleIdx = textContent.indexOf(titlePrefix);
-  if (titleIdx !== -1) {
-    const idStart = titleIdx + titlePrefix.length;
-    const idEnd = textContent.indexOf(']', idStart);
-    if (idEnd !== -1) {
-      const incidentId = textContent.substring(idStart, idEnd).trim();
-      if (incidentId && incidentId.startsWith('health-')) {
-        console.log(`Correlation via title incidentId: ${incidentId}`);
-        return incidentId;
-      }
-    }
+  const titleIncidentId = extractTag(textContent, 'TITLE: [');
+  if (titleIncidentId && titleIncidentId.startsWith('health-')) {
+    console.log(`Correlation via title incidentId: ${titleIncidentId}`);
+    return titleIncidentId;
   }
 
   console.warn('No correlation key found in message text');
@@ -413,68 +421,52 @@ function mapPriority(p: string): string {
 
 // ─── DynamoDB Operations ────────────────────────────────────────────────────
 
-async function findTaskToken(correlationKey: string): Promise<{ taskToken: string; healthEventId: string } | null> {
-  // If it's an ARN-based lookup, search by healthEventId
-  if (correlationKey.startsWith('arn:')) {
-    const healthEventArn = correlationKey.replace('arn:', '');
-    console.log(`Searching DynamoDB by healthEventId: ${healthEventArn}`);
-    const { Items } = await dynamoClient.send(new ScanCommand({
+async function findTaskToken(correlationKey: string): Promise<{ taskToken: string; investigationId: string } | null> {
+  // Preferred path: the key IS the unique investigationId (token table partition
+  // key) → a single, unambiguous GetItem. No Scan, no first-match ambiguity.
+  if (!correlationKey.startsWith('arn:')) {
+    const { Item } = await dynamoClient.send(new GetItemCommand({
       TableName: TASK_TOKEN_TABLE,
-      FilterExpression: 'healthEventId = :arn',
-      ExpressionAttributeValues: {
-        ':arn': { S: healthEventArn },
-      },
+      Key: { investigationId: { S: correlationKey } },
     }));
-
-    if (Items && Items.length > 0) {
-      return {
-        taskToken: Items[0].taskToken.S!,
-        healthEventId: Items[0].healthEventId?.S || '',
-      };
+    if (Item?.taskToken?.S) {
+      return { taskToken: Item.taskToken.S, investigationId: correlationKey };
     }
     return null;
   }
 
-  // Direct lookup by investigationId
+  // Legacy fallback for rows written before INVESTIGATION_ID tagging: scan by
+  // healthEventId. This is NOT unique across concurrent investigations for the
+  // same Health event and can only return an arbitrary match — new investigations
+  // never reach this path.
+  const healthEventArn = correlationKey.replace('arn:', '');
+  console.log(`Searching DynamoDB by healthEventId (legacy fallback): ${healthEventArn}`);
   const { Items } = await dynamoClient.send(new ScanCommand({
     TableName: TASK_TOKEN_TABLE,
-    FilterExpression: 'investigationId = :id',
+    FilterExpression: 'healthEventId = :arn',
     ExpressionAttributeValues: {
-      ':id': { S: correlationKey },
+      ':arn': { S: healthEventArn },
     },
   }));
-
-  if (Items && Items.length > 0) {
+  if (Items && Items.length > 0 && Items[0].investigationId?.S) {
     return {
       taskToken: Items[0].taskToken.S!,
-      healthEventId: Items[0].healthEventId?.S || '',
+      investigationId: Items[0].investigationId.S,
     };
   }
-
   return null;
 }
 
-async function deleteTaskToken(correlationKey: string): Promise<void> {
-  if (correlationKey.startsWith('arn:')) {
-    const healthEventArn = correlationKey.replace('arn:', '');
-    const { Items } = await dynamoClient.send(new ScanCommand({
-      TableName: TASK_TOKEN_TABLE,
-      FilterExpression: 'healthEventId = :arn',
-      ExpressionAttributeValues: {
-        ':arn': { S: healthEventArn },
-      },
-    }));
-    if (Items && Items.length > 0 && Items[0].investigationId?.S) {
-      await dynamoClient.send(new DeleteItemCommand({
-        TableName: TASK_TOKEN_TABLE,
-        Key: { investigationId: { S: Items[0].investigationId.S } },
-      }));
-    }
-    return;
-  }
-
+/**
+ * Deletes the token row by its exact investigationId (the one resolved by
+ * findTaskToken). Deleting the precise row we just consumed avoids the previous
+ * re-scan, which could delete a different row than the one that was resolved
+ * when multiple rows shared a healthEventId.
+ */
+async function deleteTaskToken(investigationId: string): Promise<void> {
+  if (!investigationId) return;
   await dynamoClient.send(new DeleteItemCommand({
     TableName: TASK_TOKEN_TABLE,
-    Key: { investigationId: { S: correlationKey } },
+    Key: { investigationId: { S: investigationId } },
   }));
 }
