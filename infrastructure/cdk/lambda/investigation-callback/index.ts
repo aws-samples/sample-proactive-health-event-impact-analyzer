@@ -265,14 +265,20 @@ function buildOutput(
   agentAnalysis: string | null,
   investigationLink: string
 ): object {
-  const priority = detail.data.priority || 'MEDIUM';
+  // The task priority (derived from the Health event category at intake) is only a
+  // fallback here. The reported severity should reflect the agent's own conclusion.
+  const taskPriority = detail.data.priority || 'MEDIUM';
 
   if (!agentAnalysis) {
+    // Degraded case: the investigation completed but we could not retrieve its
+    // analysis. This is intentionally NOT downgraded to LOW — we keep the task
+    // priority so the missing-analysis case still surfaces an OpsItem for a human
+    // to review, rather than being silently skipped by the workflow's LOW gate.
     return {
       investigationStatus: 'NO_IMPACT',
       summary: 'Investigation completed but no analysis available',
       rootCause: null,
-      priority,
+      priority: taskPriority,
       findings: [],
       recommendations: [],
       investigationLink,
@@ -280,7 +286,15 @@ function buildOutput(
   }
 
   // Parse the agent's markdown analysis to extract structured data
-  const parsed = parseAgentAnalysis(agentAnalysis, priority);
+  const parsed = parseAgentAnalysis(agentAnalysis, taskPriority);
+
+  // Severity = the highest per-workload severity the agent assigned in
+  // "## Key Findings". Fall back to the task priority only when impact exists but
+  // no severity word was parsed. No impact → LOW, so the workflow's priority gate
+  // routes it to the no-OpsItem branch.
+  const priority = parsed.hasImpact
+    ? (parsed.overallSeverity || taskPriority)
+    : 'LOW';
 
   return {
     investigationStatus: parsed.hasImpact ? 'IMPACT_DETECTED' : 'NO_IMPACT',
@@ -297,10 +311,11 @@ function buildOutput(
  * Parses the agent's markdown analysis into structured findings and recommendations.
  * The agent produces rich markdown with headers, tables, and bullet points.
  */
-function parseAgentAnalysis(analysis: string, priority: string): {
+function parseAgentAnalysis(analysis: string, fallbackPriority: string): {
   hasImpact: boolean;
   summary: string;
   rootCause: string | null;
+  overallSeverity: string | null;
   findings: Array<{ description: string; severity: string; affectedResources: string[]; owningTeam?: string }>;
   recommendations: Array<{ description: string; priority: string }>;
 } {
@@ -308,6 +323,7 @@ function parseAgentAnalysis(analysis: string, priority: string): {
     hasImpact: false,
     summary: '',
     rootCause: null as string | null,
+    overallSeverity: null as string | null,
     findings: [] as Array<{ description: string; severity: string; affectedResources: string[]; owningTeam?: string }>,
     recommendations: [] as Array<{ description: string; priority: string }>,
   };
@@ -326,18 +342,28 @@ function parseAgentAnalysis(analysis: string, priority: string): {
   const answersSection = analysis.match(/## Answers to Your Questions([\s\S]*?)$/);
   const contentToSearch = findingsSection?.[1] || answersSection?.[1] || analysis;
 
+  // Severities of ALL findings, used to compute the overall severity. Kept
+  // separate from result.findings, which is capped at 5 for display — otherwise
+  // a CRITICAL workload listed 6th would be dropped and the overall severity
+  // (and the resulting OpsItem) would be under-reported.
+  const allFindingSeverities: string[] = [];
   const bulletFindings = contentToSearch.match(/[-•*]\s+\*\*(.+?)\*\*[:\s]*(.+)/g);
   if (bulletFindings) {
-    for (const bullet of bulletFindings.slice(0, 5)) {
+    bulletFindings.forEach((bullet, i) => {
       const match = bullet.match(/[-•*]\s+\*\*(.+?)\*\*[:\s]*(.*)/);
-      if (match) {
+      if (!match) return;
+      // The agent writes the impact severity in the bullet detail
+      // ("- **web-tier**: HIGH — ..."); use it, not the intake priority.
+      const severity = parseSeverity(match[2]) || fallbackPriority;
+      allFindingSeverities.push(severity);
+      if (i < 5) {
         result.findings.push({
           description: `${match[1]}: ${match[2]}`.trim(),
-          severity: priority,
+          severity,
           affectedResources: [],
         });
       }
-    }
+    });
   }
 
   // Extract recommendations from priority tables or numbered lists
@@ -406,10 +432,14 @@ function parseAgentAnalysis(analysis: string, priority: string): {
   if (result.findings.length === 0 && result.hasImpact) {
     result.findings.push({
       description: result.summary.substring(0, 200),
-      severity: priority,
+      severity: fallbackPriority,
       affectedResources: [],
     });
+    allFindingSeverities.push(fallbackPriority);
   }
+
+  // Overall severity = the highest severity across ALL findings (the agent's conclusion).
+  result.overallSeverity = highestSeverity(allFindingSeverities);
 
   return result;
 }
@@ -417,6 +447,33 @@ function parseAgentAnalysis(analysis: string, priority: string): {
 function mapPriority(p: string): string {
   const map: Record<string, string> = { P1: 'CRITICAL', P2: 'HIGH', P3: 'MEDIUM', P4: 'LOW' };
   return map[p] || 'MEDIUM';
+}
+
+// Severity ranking used to pick the overall (highest) investigation severity.
+const SEVERITY_RANK: Record<string, number> = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1, MINIMAL: 0 };
+
+/**
+ * Extracts the impact-severity word the agent wrote in a "## Key Findings"
+ * bullet (e.g. "- **web-tier**: HIGH — ..."). Returns null when none is present.
+ */
+function parseSeverity(text: string): string | null {
+  // Per the skill's "## Key Findings" format the severity leads the bullet detail
+  // ("<SEVERITY> — <statement>"), so only accept a severity word at the start
+  // (after optional markdown/whitespace). This avoids picking up a severity word
+  // later in the sentence (e.g. "LOW baseline, escalates to CRITICAL under load").
+  const m = text.trim().toUpperCase().match(/^[*_\s]*(CRITICAL|HIGH|MEDIUM|LOW|MINIMAL)\b/);
+  return m ? m[1] : null;
+}
+
+/** Returns the highest-ranked severity in the list, or null if the list is empty. */
+function highestSeverity(severities: string[]): string | null {
+  let best: string | null = null;
+  for (const s of severities) {
+    if (best === null || (SEVERITY_RANK[s] ?? -1) > (SEVERITY_RANK[best] ?? -1)) {
+      best = s;
+    }
+  }
+  return best;
 }
 
 // ─── DynamoDB Operations ────────────────────────────────────────────────────
