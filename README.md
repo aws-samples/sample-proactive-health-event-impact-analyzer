@@ -1,3 +1,16 @@
+> [!IMPORTANT]
+> ## 📦 This project has moved
+>
+> This solution is now maintained as part of the **GenAI Ops Demo Library** monorepo.
+> Please use the new location for the latest code, fixes, and updates:
+>
+> ### 👉 [aws-samples/sample-aws-genai-ops-demos → observability/proactive-health-event-impact-analyzer](https://github.com/aws-samples/sample-aws-genai-ops-demos/tree/main/observability/proactive-health-event-impact-analyzer)
+>
+> This repository is **archived** and read-only. It remains available for reference,
+> but will no longer receive updates. All future development happens in the monorepo above.
+
+---
+
 # Use AWS DevOps Agent to triage and route AWS Health event impact
 
 > **This is a sample application** demonstrating how to build automated AWS Health event impact assessment and multi-team notification routing using AWS DevOps Agent. Use it as a reference architecture or starting point for your own implementation.
